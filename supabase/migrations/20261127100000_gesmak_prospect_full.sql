@@ -5,6 +5,9 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+ALTER TABLE public.establishments ADD COLUMN IF NOT EXISTS services text[];
+ALTER TABLE public.establishments ADD COLUMN IF NOT EXISTS allowed_types text[];
+
 -- 1. Agents commerciaux & Direction KEVIN TECH PRO
 CREATE TABLE IF NOT EXISTS public.prospect_agents (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -36,7 +39,12 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT
-    COALESCE(public.is_platform_admin(), false)
+    EXISTS (
+      SELECT 1 FROM public.members m
+      WHERE m.user_id = auth.uid()
+        AND m.role IN ('super_admin', 'admin')
+        AND m.status = 'active'
+    )
     OR EXISTS (
       SELECT 1 FROM public.prospect_agents pa
       WHERE pa.user_id = auth.uid()
@@ -241,7 +249,6 @@ CREATE TRIGGER trg_protect_prospect_agent_role
   FOR EACH ROW
   EXECUTE FUNCTION public.protect_prospect_agent_role();
 
--- Un commercial ne peut pas s'auto-valider client_actif ni réattribuer un prospect
 CREATE OR REPLACE FUNCTION public.guard_prospect_lead_changes()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -253,7 +260,6 @@ DECLARE
 BEGIN
   NEW.updated_at := now();
   IF TG_OP = 'INSERT' THEN
-    -- Anti-doublon actif sur téléphone normalisé (hors prospects expirés)
     SELECT agent_id INTO v_existing_owner
       FROM public.prospect_leads
      WHERE normalized_phone = NEW.normalized_phone
@@ -303,7 +309,6 @@ ALTER TABLE public.prospect_commissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.prospect_tickets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.prospect_audit_logs ENABLE ROW LEVEL SECURITY;
 
--- prospect_agents
 DROP POLICY IF EXISTS pa_select ON public.prospect_agents;
 CREATE POLICY pa_select ON public.prospect_agents FOR SELECT TO authenticated
   USING (user_id = auth.uid() OR public.is_prospect_supervisor());
@@ -317,7 +322,6 @@ CREATE POLICY pa_update ON public.prospect_agents FOR UPDATE TO authenticated
   USING (user_id = auth.uid() OR public.is_prospect_admin())
   WITH CHECK (user_id = auth.uid() OR public.is_prospect_admin());
 
--- prospect_leads
 DROP POLICY IF EXISTS pl_select ON public.prospect_leads;
 CREATE POLICY pl_select ON public.prospect_leads FOR SELECT TO authenticated
   USING (
@@ -344,13 +348,11 @@ CREATE POLICY pl_update ON public.prospect_leads FOR UPDATE TO authenticated
     OR agent_id = public.current_prospect_agent_id()
   );
 
--- prospect_visits
 DROP POLICY IF EXISTS pv_all ON public.prospect_visits;
 CREATE POLICY pv_all ON public.prospect_visits FOR ALL TO authenticated
   USING (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id())
   WITH CHECK (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id());
 
--- prospect_payments (commercial peut soumettre, seule Direction peut valider/rejeter)
 DROP POLICY IF EXISTS pp_select ON public.prospect_payments;
 CREATE POLICY pp_select ON public.prospect_payments FOR SELECT TO authenticated
   USING (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id());
@@ -367,7 +369,6 @@ CREATE POLICY pp_update_admin ON public.prospect_payments FOR UPDATE TO authenti
   USING (public.is_prospect_admin())
   WITH CHECK (public.is_prospect_admin());
 
--- prospect_commissions (lecture commercial, écriture Direction uniquement)
 DROP POLICY IF EXISTS pc_select ON public.prospect_commissions;
 CREATE POLICY pc_select ON public.prospect_commissions FOR SELECT TO authenticated
   USING (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id());
@@ -377,13 +378,11 @@ CREATE POLICY pc_admin ON public.prospect_commissions FOR ALL TO authenticated
   USING (public.is_prospect_admin())
   WITH CHECK (public.is_prospect_admin());
 
--- prospect_tickets
 DROP POLICY IF EXISTS pt_all ON public.prospect_tickets;
 CREATE POLICY pt_all ON public.prospect_tickets FOR ALL TO authenticated
   USING (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id())
   WITH CHECK (public.is_prospect_supervisor() OR agent_id = public.current_prospect_agent_id());
 
--- prospect_audit_logs
 DROP POLICY IF EXISTS pal_select ON public.prospect_audit_logs;
 CREATE POLICY pal_select ON public.prospect_audit_logs FOR SELECT TO authenticated
   USING (public.is_prospect_supervisor());
@@ -396,7 +395,6 @@ CREATE POLICY pal_insert ON public.prospect_audit_logs FOR INSERT TO authenticat
 -- RPC MÉTIER : EXPIRATION 14J, ACTIVATION ESSAI GESMAK, PAIEMENT & COMMISSION
 -- ============================================================================
 
--- 1) Libérer les prospects inactifs depuis > 14 jours
 CREATE OR REPLACE FUNCTION public.release_expired_prospects()
 RETURNS int
 LANGUAGE plpgsql
@@ -425,7 +423,6 @@ BEGIN
 END;
 $$;
 
--- 2) Réattribuer un prospect avec trace d'audit
 CREATE OR REPLACE FUNCTION public.reassign_prospect_lead(
   p_lead_id uuid,
   p_new_agent_id uuid,
@@ -469,7 +466,6 @@ BEGIN
 END;
 $$;
 
--- 3) Ouvrir l'essai 14 jours et créer/lier l'établissement dans GESMAK (Direction)
 CREATE OR REPLACE FUNCTION public.activate_prospect_trial(p_lead_id uuid)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -481,6 +477,7 @@ DECLARE
   v_est_id uuid;
   v_main_type text;
   v_tier text;
+  v_addr text;
 BEGIN
   IF NOT public.is_prospect_admin() THEN
     RAISE EXCEPTION 'Seule la Direction peut activer un essai GESMAK' USING ERRCODE = '42501';
@@ -492,6 +489,7 @@ BEGIN
   END IF;
 
   v_main_type := COALESCE(v_lead.business_types[1], 'maquis');
+  v_addr := NULLIF(TRIM(COALESCE(v_lead.commune, '') || ' ' || COALESCE(v_lead.quartier, '')), '');
   v_tier := CASE
     WHEN v_lead.services_count >= 4 THEN 'business'
     WHEN v_lead.services_count >= 2 THEN 'pro'
@@ -500,14 +498,15 @@ BEGIN
 
   IF v_lead.linked_establishment_id IS NULL THEN
     INSERT INTO public.establishments (
-      name, type, phone, address, city, services, allowed_types,
+      name, type, phone, address, latitude, longitude, services, allowed_types,
       subscription_status, trial_ends_at, plan_tier, created_by
     ) VALUES (
       v_lead.establishment_name,
       v_main_type,
       v_lead.phone,
-      COALESCE(v_lead.quartier, v_lead.commune),
-      v_lead.commune,
+      v_addr,
+      v_lead.latitude,
+      v_lead.longitude,
       v_lead.business_types,
       v_lead.business_types,
       'trial',
@@ -543,7 +542,6 @@ BEGIN
 END;
 $$;
 
--- 4) Valider paiement Wave + activer GESMAK + générer commission automatiquement
 CREATE OR REPLACE FUNCTION public.approve_prospect_payment_and_activate(
   p_payment_id uuid,
   p_note text DEFAULT NULL
@@ -559,6 +557,7 @@ DECLARE
   v_est_id uuid;
   v_main_type text;
   v_tier text;
+  v_addr text;
   v_comm_amount int := 0;
 BEGIN
   IF NOT public.is_prospect_admin() THEN
@@ -583,6 +582,7 @@ BEGIN
    WHERE id = p_payment_id;
 
   v_main_type := COALESCE(v_lead.business_types[1], 'maquis');
+  v_addr := NULLIF(TRIM(COALESCE(v_lead.commune, '') || ' ' || COALESCE(v_lead.quartier, '')), '');
   v_tier := CASE
     WHEN v_lead.services_count >= 4 THEN 'business'
     WHEN v_lead.services_count >= 2 THEN 'pro'
@@ -590,22 +590,21 @@ BEGIN
   END;
 
   IF v_pay.payment_kind = 'acompte_essai_b' THEN
-    -- Active l'essai 14j sur GESMAK
     PERFORM public.activate_prospect_trial(v_lead.id);
     RETURN jsonb_build_object('ok', true, 'kind', 'acompte_essai_b');
   END IF;
 
-  -- Activation complète ou renouvellement dans GESMAK
   IF v_lead.linked_establishment_id IS NULL THEN
     INSERT INTO public.establishments (
-      name, type, phone, address, city, services, allowed_types,
+      name, type, phone, address, latitude, longitude, services, allowed_types,
       subscription_status, subscription_ends_at, last_payment_at, plan_tier, created_by
     ) VALUES (
       v_lead.establishment_name,
       v_main_type,
       v_lead.phone,
-      COALESCE(v_lead.quartier, v_lead.commune),
-      v_lead.commune,
+      v_addr,
+      v_lead.latitude,
+      v_lead.longitude,
       v_lead.business_types,
       v_lead.business_types,
       'active',
@@ -657,7 +656,6 @@ BEGIN
 END;
 $$;
 
--- 5) Payer une commission (Direction uniquement)
 CREATE OR REPLACE FUNCTION public.pay_prospect_commission(
   p_commission_id uuid,
   p_wave_payout_ref text
