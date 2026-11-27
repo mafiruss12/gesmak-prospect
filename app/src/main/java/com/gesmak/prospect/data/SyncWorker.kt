@@ -33,6 +33,7 @@ class SyncWorker(
                     "add_visit" -> api.createVisit(token, SessionStore.jsonToVisit(obj))
                     "submit_payment" -> api.submitPayment(token, SessionStore.jsonToPayment(obj))
                     "add_ticket" -> api.createTicket(token, SessionStore.jsonToTicket(obj))
+                    else -> Unit
                 }
             }.isSuccess
             if (!ok) {
